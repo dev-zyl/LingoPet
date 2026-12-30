@@ -1,3 +1,4 @@
+mod llm;
 mod pet_import;
 
 use serde::Serialize;
@@ -46,14 +47,14 @@ const SYSTEM_AUDIO_PEAK_THRESHOLD: f32 = 0.0015;
 
 fn api_key_entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(API_KEY_SERVICE, API_KEY_ACCOUNT)
-        .map_err(|e| format!("Failed to open credential storage: {e}"))
+        .map_err(|_| "无法打开系统凭据存储".to_string())
 }
 
 #[tauri::command]
 fn set_api_key(key: String) -> Result<(), String> {
     api_key_entry()?
         .set_password(&key)
-        .map_err(|e| format!("Failed to save API key: {e}"))
+        .map_err(|_| "无法将 API Key 保存到系统凭据".to_string())
 }
 
 #[tauri::command]
@@ -61,7 +62,7 @@ fn get_api_key() -> Result<Option<String>, String> {
     match api_key_entry()?.get_password() {
         Ok(key) => Ok(Some(key)),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(format!("Failed to read API key: {error}")),
+        Err(_) => Err("无法从系统凭据读取 API Key".into()),
     }
 }
 
@@ -74,7 +75,7 @@ fn has_api_key() -> Result<bool, String> {
 fn delete_api_key() -> Result<(), String> {
     match api_key_entry()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(format!("Failed to delete API key: {error}")),
+        Err(_) => Err("无法从系统凭据删除 API Key".into()),
     }
 }
 
@@ -1216,6 +1217,7 @@ pub fn run() {
             Some(vec!["--silent"]),
         ))
         .setup(|app| {
+            app.manage(llm::LlmClient::new()?);
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -1256,6 +1258,8 @@ pub fn run() {
             get_api_key,
             has_api_key,
             delete_api_key,
+            llm::llm_list_models,
+            llm::llm_chat_completion,
             move_to_trash,
             write_export_file,
             read_custom_tags,

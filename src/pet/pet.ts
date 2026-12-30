@@ -1,4 +1,5 @@
 import "./pet.css";
+import { chatCompletion, isTauriRuntime, MissingApiKeyError, normalizeApiEndpoint, saveApiKey, testConnection } from "../llm";
 import { getCurrentWindow, cursorPosition, currentMonitor, LogicalSize, PhysicalPosition } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -720,7 +721,6 @@ const GOODBYE_SPEECH_POOL = [
 // ── API Settings & Chat Mode ──
 
 const LS_API_ENDPOINT = "pet_api_endpoint";
-const LS_API_KEY = "pet_api_key";
 const LS_API_MODEL = "pet_api_model";
 const LS_CHAT_MODE = "pet_chat_mode";
 const LS_PERSONA_MODE = "pet_persona_mode";
@@ -735,7 +735,6 @@ const LS_PET_ASSETS_VERSION = "pet_assets_version";
 const LS_PET_EXTERNAL_SPEECH = "pet_external_speech";
 const LS_PET_WINDOW_STATE_VERSION = "pet_window_state_version";
 const DEFAULT_FOCUS_DISPLAY_TEXT = "专注中";
-let apiKeyMigrationWarned = false;
 
 function getPrimaryPetId(): string {
   const saved = localStorage.getItem(LS_PRIMARY_PET_ID);
@@ -744,41 +743,6 @@ function getPrimaryPetId(): string {
 
 function rememberPrimaryPetId(petId: string): void {
   localStorage.setItem(LS_PRIMARY_PET_ID, petId);
-}
-
-function isTauriRuntime(): boolean {
-  return "__TAURI_INTERNALS__" in window;
-}
-
-async function saveApiKey(key: string): Promise<void> {
-  if (!isTauriRuntime()) {
-    localStorage.setItem(LS_API_KEY, key);
-    return;
-  }
-  await invoke("set_api_key", { key });
-  localStorage.removeItem(LS_API_KEY);
-}
-
-async function getApiKey(): Promise<string | null> {
-  if (!isTauriRuntime()) return localStorage.getItem(LS_API_KEY);
-
-  const legacyKey = localStorage.getItem(LS_API_KEY);
-  if (legacyKey) {
-    try {
-      await invoke("set_api_key", { key: legacyKey });
-      localStorage.removeItem(LS_API_KEY);
-      return legacyKey;
-    } catch (err) {
-      console.warn("API key migration failed:", err);
-      if (!apiKeyMigrationWarned) {
-        apiKeyMigrationWarned = true;
-        showSpeech("API Key 安全迁移失败，请重新保存 API 设置", 5000);
-      }
-      return null;
-    }
-  }
-
-  return await invoke<string | null>("get_api_key");
 }
 
 function getSavedSummonedPetIds(): string[] {
@@ -2337,6 +2301,13 @@ async function restoreSavedSummonedPets(): Promise<void> {
   }
 }
 
+function showApiError(err: unknown): void {
+  // Keep the status and reason visible in the small space above the pet.
+  const message = err instanceof Error ? err.message : String(err);
+  const chars = Array.from(message);
+  showSpeech(chars.length > 22 ? chars.slice(0, 21).join("") + "…" : message, 6000);
+}
+
 function setupApiSettingsPanel(): void {
   const panel = document.getElementById("api-settings-panel");
   const saveBtn = document.getElementById("api-settings-save") as HTMLButtonElement | null;
@@ -2349,56 +2320,34 @@ function setupApiSettingsPanel(): void {
     const modelInput = document.getElementById("api-model") as HTMLInputElement | null;
     if (!epInput || !keyInput) return;
 
-    let endpoint = epInput.value.trim().replace(/\/+$/, "");
-    if (!endpoint.endsWith("/chat/completions")) {
-      endpoint += "/v1/chat/completions";
-    }
-    epInput.value = endpoint;
-
     const key = keyInput.value.trim();
     const userModel = modelInput?.value.trim() || "gpt-3.5-turbo";
-    if (!endpoint || !key) return;
+    if (!epInput.value.trim()) {
+      showSpeech("请先填写大模型地址", 3000);
+      return;
+    }
 
     saveBtn.disabled = true;
     saveBtn.textContent = "测试中...";
     saveBtn.classList.remove("success", "error");
 
     try {
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          model: userModel,
-          messages: [{ role: "user", content: "hi" }],
-          max_tokens: 1,
-        }),
-      });
-
-      if (resp.ok) {
-        saveBtn.classList.add("success");
-        await saveApiKey(key);
-        saveBtn.textContent = "连接成功";
-        localStorage.setItem(LS_API_ENDPOINT, endpoint);
-        localStorage.setItem(LS_API_MODEL, userModel);
-        setTimeout(() => {
-          panel.style.display = "none";
-          saveBtn.classList.remove("success");
-          saveBtn.textContent = "保存";
-          saveBtn.disabled = false;
-        }, 1000);
-      } else {
-        saveBtn.classList.add("error");
-        saveBtn.textContent = "配置有误";
-        setTimeout(() => {
-          saveBtn.classList.remove("error");
-          saveBtn.textContent = "保存";
-          saveBtn.disabled = false;
-        }, 1500);
-      }
-    } catch {
+      const endpoint = normalizeApiEndpoint(epInput.value);
+      epInput.value = endpoint;
+      await testConnection(endpoint, userModel, "hi", key);
+      if (key) await saveApiKey(key);
+      saveBtn.classList.add("success");
+      saveBtn.textContent = "连接成功";
+      localStorage.setItem(LS_API_ENDPOINT, endpoint);
+      localStorage.setItem(LS_API_MODEL, userModel);
+      setTimeout(() => {
+        panel.style.display = "none";
+        saveBtn.classList.remove("success");
+        saveBtn.textContent = "保存";
+        saveBtn.disabled = false;
+      }, 1000);
+    } catch (err) {
+      showApiError(err);
       saveBtn.classList.add("error");
       saveBtn.textContent = "配置有误";
       setTimeout(() => {
@@ -2911,18 +2860,10 @@ async function triggerSmartSpeech(): Promise<void> {
     return;
   }
 
-  let endpoint = localStorage.getItem(LS_API_ENDPOINT);
-  const apiKey = await getApiKey();
-
-  if (!endpoint || !apiKey) {
+  const endpoint = localStorage.getItem(LS_API_ENDPOINT);
+  if (!endpoint) {
     showSpeech("请先配置 API 节点", 3000);
     return;
-  }
-
-  // 地址自动修正：去除空格，补全 /chat/completions
-  endpoint = endpoint.trim().replace(/\/+$/, "");
-  if (!endpoint.endsWith("/chat/completions")) {
-    endpoint += "/v1/chat/completions";
   }
 
   const now = new Date();
@@ -2952,37 +2893,22 @@ async function triggerSmartSpeech(): Promise<void> {
   const systemPrompt = `设定：${basePersona}\n当前系统时间：${timeString}。\n要求：请结合当前真实时间与你的设定，用不超过20个字回复或吐槽。严禁包含任何表情符号、颜文字或多余的解释。`;
 
   try {
-    const resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: "现在请跟我打招呼或者吐槽我。" },
-        ],
-        max_tokens: 80,
-        temperature: 0.9,
-      }),
+    const text = await chatCompletion(endpoint, {
+      model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: "现在请跟我打招呼或者吐槽我。" },
+      ],
+      max_tokens: 80,
+      temperature: 0.9,
     });
-
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
-    const text = data.choices?.[0]?.message?.content?.trim();
-    if (text) {
-      showSpeech(text, 3000);
-      lastSmartSpeechTimestamp = nowTs;
-    } else {
-      throw new Error("Empty response");
-    }
+    if (!text) throw new Error("大模型返回数据格式异常，回复为空");
+    showSpeech(text, 3000);
   } catch (err) {
-    console.error("LLM request failed:", err);
-    lastSmartSpeechTimestamp = nowTs;
-    showSpeech("大模型调用失败，先聊聊天吧", 4000);
+    showApiError(err);
+    if (err instanceof MissingApiKeyError) return;
   }
+  lastSmartSpeechTimestamp = nowTs;
 }
 
 function fetchHitokoto(): void {
