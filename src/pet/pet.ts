@@ -1,5 +1,6 @@
 import "./pet.css";
-import { getCurrentWindow, cursorPosition, currentMonitor, LogicalSize, PhysicalPosition } from "@tauri-apps/api/window";
+import { getCurrentWindow, currentMonitor, LogicalSize, PhysicalPosition, type Monitor } from "@tauri-apps/api/window";
+import { desktopCursor, dragPosition, dropTarget, windowCursor } from "./drag";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -640,8 +641,7 @@ let mouseDownX = 0;
 let mouseDownY = 0;
 let manualDragFrame: number | null = null;
 let manualDragSessionId = 0;
-let dragOffsetX = 0;
-let dragOffsetY = 0;
+let pendingDrop: Promise<void> | null = null;
 let petWindowOffsetX = 0;
 let petWindowOffsetBottom = 0;
 
@@ -651,6 +651,13 @@ let lastActivityTime = Date.now();
 
 // ── Always-on-Top State (persisted) ──
 let isAlwaysOnTop = localStorage.getItem("pet-always-on-top") !== "false";
+
+async function setPetAlwaysOnTop(enabled: boolean): Promise<void> {
+  const appWindow = getCurrentWindow();
+  await appWindow.setAlwaysOnTop(enabled);
+  if (isMacOSRuntime()) await appWindow.setVisibleOnAllWorkspaces(enabled);
+}
+
 const LS_PET_SIZE_SCALE = "pet_size_scale";
 const PET_BASE_WIDTH = 192;
 const PET_BASE_HEIGHT = 208;
@@ -872,10 +879,9 @@ function getPetPixelSize(scale = getPetSizeScale()): { width: number; height: nu
   };
 }
 
-function getPetVisualRectInWindow(width: number, height: number, scale = getPetSizeScale()): { left: number; top: number; width: number; height: number } {
-  void scale;
-  const visualWidth = PET_BASE_WIDTH;
-  const visualHeight = PET_BASE_HEIGHT;
+function getPetVisualRectInWindow(width: number, height: number, displayScale = window.devicePixelRatio): { left: number; top: number; width: number; height: number } {
+  const visualWidth = PET_BASE_WIDTH * displayScale;
+  const visualHeight = PET_BASE_HEIGHT * displayScale;
   return {
     left: width / 2 - visualWidth / 2,
     top: height - visualHeight,
@@ -2276,7 +2282,7 @@ function setupManagerSettingsSync(): void {
     if (nextAlwaysOnTop !== lastAlwaysOnTop) {
       lastAlwaysOnTop = nextAlwaysOnTop;
       isAlwaysOnTop = nextAlwaysOnTop;
-      void getCurrentWindow().setAlwaysOnTop(nextAlwaysOnTop);
+      void setPetAlwaysOnTop(nextAlwaysOnTop);
     }
 
     const nextMusicRhythmSyncMode = getMusicRhythmSyncMode();
@@ -2770,9 +2776,8 @@ function setupTodoPanel(): void {
 
   async function alertReminder(item: TodoItem): Promise<void> {
     dismissActiveReminder?.();
-    const appWindow = getCurrentWindow();
     const wasOnTop = isAlwaysOnTop;
-    if (!wasOnTop) await appWindow.setAlwaysOnTop(true);
+    if (!wasOnTop) await setPetAlwaysOnTop(true);
 
     reminderAudio = new Audio(new URL("../assets/audio/crunch.mp3", import.meta.url).href);
     reminderAudio.loop = true;
@@ -2795,7 +2800,7 @@ function setupTodoPanel(): void {
       container?.classList.remove("reminder-pulse");
       document.getElementById("pet-speech-bubble")?.classList.remove("show-bubble");
       void updateSpeechBubbleWindowState(false);
-      if (!wasOnTop) void appWindow.setAlwaysOnTop(false);
+      if (!wasOnTop && !isAlwaysOnTop) void setPetAlwaysOnTop(false);
       hitbox?.removeEventListener("click", dismissReminder);
       if (dismissActiveReminder === dismissReminder) dismissActiveReminder = null;
     };
@@ -3002,6 +3007,19 @@ function activeModeAnimationState(engine: PetEngine): string | null {
   return null;
 }
 
+async function placePetOnRelease(session: number): Promise<void> {
+  const target = await dropTarget(isMacOSRuntime(), mouseDownX, mouseDownY);
+  if (!target || session !== manualDragSessionId || isMouseDown || isExiting) return;
+  const { monitor, position } = target;
+  const scale = monitor.scaleFactor;
+  const next = clampPetVisualWindowPositionToBounds(
+    position.x, position.y, Math.round(window.innerWidth * scale), Math.round(window.innerHeight * scale),
+    monitorBounds(monitor), scale,
+  );
+  const physical = new PhysicalPosition(next);
+  await getCurrentWindow().setPosition(isMacOSRuntime() ? physical.toLogical(scale) : physical);
+}
+
 function forceEndDrag(engine: PetEngine, container: HTMLElement): void {
   const didDrag = hasStartedDragging;
   if (manualDragFrame !== null) {
@@ -3023,6 +3041,9 @@ function forceEndDrag(engine: PetEngine, container: HTMLElement): void {
   isDraggingInProgress = false;
   if (didDrag) {
     lastDragEndTime = Date.now();
+    pendingDrop = placePetOnRelease(manualDragSessionId).catch((err) => {
+      console.warn("Failed to position pet on release:", err);
+    });
   }
   lastActivityTime = Date.now();
   lastPetInteractionTime = Date.now();
@@ -3030,13 +3051,13 @@ function forceEndDrag(engine: PetEngine, container: HTMLElement): void {
 
 function startManualWindowDrag(engine: PetEngine, container: HTMLElement): void {
   const appWindow = getCurrentWindow();
-  const boundsPromise = Promise.all([appWindow.outerSize(), getRoamBounds()]);
+  const macOS = isMacOSRuntime();
   const dragSessionId = ++manualDragSessionId;
   let isMoveInFlight = false;
   let lastDragWindowX = Number.NaN;
   let lastDragWindowY = Number.NaN;
   let lastDragCursorX = Number.NaN;
-  let queuedWindowPosition: { x: number; y: number } | null = null;
+  let queuedWindowPosition: ReturnType<typeof dragPosition> | null = null;
 
   container.classList.add("is-dragging");
 
@@ -3057,8 +3078,9 @@ function startManualWindowDrag(engine: PetEngine, container: HTMLElement): void 
     lastDragWindowX = next.x;
     lastDragWindowY = next.y;
     isMoveInFlight = true;
-    void appWindow.setPosition(new PhysicalPosition(next.x, next.y))
+    void appWindow.setPosition(next)
       .catch((err) => {
+        if (dragSessionId !== manualDragSessionId) return;
         console.warn("manual drag failed:", err);
         forceEndDrag(engine, container);
       })
@@ -3074,34 +3096,24 @@ function startManualWindowDrag(engine: PetEngine, container: HTMLElement): void 
       return;
     }
 
-    void cursorPosition()
-      .then(async (pos) => {
-        const [size, bounds] = await boundsPromise;
+    void desktopCursor(macOS)
+      .then((pos) => {
         if (dragSessionId !== manualDragSessionId || !isMouseDown || !hasStartedDragging || isExiting) return;
-        const nextPosition = clampPetVisualWindowPositionToBounds(
-          pos.x - dragOffsetX,
-          pos.y - dragOffsetY,
-          size.width,
-          size.height,
-          bounds,
-        );
-        const nextX = nextPosition.x;
-        const nextY = nextPosition.y;
         if (Number.isFinite(lastDragCursorX) && Math.abs(pos.x - lastDragCursorX) > 3) {
           applyDragRunningState(engine, pos.x < lastDragCursorX ? "left" : "right");
         }
         lastDragCursorX = pos.x;
         updateLastKnownCursor(pos.x, pos.y);
-        if (dragSessionId !== manualDragSessionId || !isMouseDown || !hasStartedDragging || isExiting) return;
-        queuedWindowPosition = { x: nextX, y: nextY };
+        queuedWindowPosition = dragPosition(pos, mouseDownX, mouseDownY, window.devicePixelRatio);
         applyLatestWindowPosition();
       })
       .catch((err) => {
+        if (dragSessionId !== manualDragSessionId) return;
         console.warn("manual drag failed:", err);
         forceEndDrag(engine, container);
       })
       .finally(() => {
-        if (isMouseDown && hasStartedDragging && !isExiting) {
+        if (dragSessionId === manualDragSessionId && isMouseDown && hasStartedDragging && !isExiting) {
           manualDragFrame = window.requestAnimationFrame(dragLoop);
         }
       });
@@ -3289,31 +3301,20 @@ async function setCursorPassthrough(ignore: boolean): Promise<void> {
 
 function setupCursorPassthrough(): void {
   const appWindow = getCurrentWindow();
+  const macOS = isMacOSRuntime();
   let inFlight = false;
-  let cachedScaleFactor = 1;
-  let lastScaleRefreshAt = 0;
 
   window.setInterval(() => {
     if (isExiting || inFlight) return;
 
     inFlight = true;
-    const now = Date.now();
-    const scalePromise = now - lastScaleRefreshAt > 3000
-      ? appWindow.scaleFactor().then((scaleFactor) => {
-          cachedScaleFactor = scaleFactor;
-          lastScaleRefreshAt = now;
-          return scaleFactor;
-        })
-      : Promise.resolve(cachedScaleFactor);
-
     void Promise.all([
-      cursorPosition(),
+      windowCursor(macOS),
       appWindow.outerPosition(),
-      scalePromise,
-    ]).then(([cursor, position, scaleFactor]) => {
+    ]).then(([cursor, position]) => {
       updateLastKnownCursor(cursor.x, cursor.y);
-      const localX = (cursor.x - position.x) / scaleFactor;
-      const localY = (cursor.y - position.y) / scaleFactor;
+      const localX = (cursor.x - position.x) / window.devicePixelRatio;
+      const localY = (cursor.y - position.y) / window.devicePixelRatio;
       const needsPetInput = isManualPetControlActive()
         || isPetMenuOpen
         || isPetPanelOpen
@@ -3413,8 +3414,8 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function clampPetVisualWindowPositionToBounds(x: number, y: number, width: number, height: number, bounds: RoamBounds): { x: number; y: number } {
-  const visualRect = getPetVisualRectInWindow(width, height);
+function clampPetVisualWindowPositionToBounds(x: number, y: number, width: number, height: number, bounds: RoamBounds, displayScale = window.devicePixelRatio): { x: number; y: number } {
+  const visualRect = getPetVisualRectInWindow(width, height, displayScale);
   const desiredVisualLeft = x + visualRect.left;
   const desiredVisualTop = y + visualRect.top;
   const clampedVisualLeft = clamp(
@@ -3551,7 +3552,7 @@ async function tickCatWalkChase(engine: PetEngine, state: RoamState, now: number
     return false;
   }
 
-  const cursor = await cursorPosition();
+  const cursor = await windowCursor(isMacOSRuntime());
   updateLastKnownCursor(cursor.x, cursor.y);
 
   if (now - state.lastWindowSyncAt > 220) {
@@ -3653,6 +3654,7 @@ async function syncRoamStateFromWindow(engine: PetEngine, state: RoamState, make
     appWindow.outerPosition(),
     appWindow.outerSize(),
   ]);
+  if (isManualPetControlActive() || pendingDrop) return;
   const nextX = position.x + size.width / 2 + petWindowOffsetX;
   const nextY = position.y + size.height - petWindowOffsetBottom;
   const moved = Math.abs(nextX - state.x) > 2 || Math.abs(nextY - state.y) > 2 || size.width !== state.width || size.height !== state.height;
@@ -3661,6 +3663,8 @@ async function syncRoamStateFromWindow(engine: PetEngine, state: RoamState, make
   state.y = nextY;
   state.width = size.width;
   state.height = size.height;
+  state.lastAppliedWindowX = position.x;
+  state.lastAppliedWindowY = position.y;
   state.lastWindowSyncAt = performance.now();
   clampRoamToBounds(engine, state);
   await applyRoamWindowPosition(state);
@@ -3748,16 +3752,18 @@ function getRoamPlatformSupport(state: RoamState, platform: RoamPlatform): { sup
   return { support, distance };
 }
 
+function monitorBounds({ workArea }: Monitor): RoamBounds {
+  return {
+    left: workArea.position.x,
+    top: workArea.position.y,
+    right: workArea.position.x + workArea.size.width,
+    bottom: workArea.position.y + workArea.size.height,
+  };
+}
+
 async function getRoamBounds(): Promise<RoamBounds> {
   const monitor = await currentMonitor();
-  if (monitor) {
-    return {
-      left: monitor.workArea.position.x,
-      top: monitor.workArea.position.y,
-      right: monitor.workArea.position.x + monitor.workArea.size.width,
-      bottom: monitor.workArea.position.y + monitor.workArea.size.height,
-    };
-  }
+  if (monitor) return monitorBounds(monitor);
 
   const currentScreen = window.screen as Screen & {
     availLeft?: number;
@@ -4073,6 +4079,8 @@ function refreshGroundingAfterDrag(engine: PetEngine, state: RoamState): void {
 }
 
 async function applyRoamWindowPosition(state: RoamState): Promise<void> {
+  // A platform scan or cursor read can finish after a drag has started.
+  if (isManualPetControlActive() || pendingDrop) return;
   const position = clampPetVisualWindowPositionToBounds(
     state.x - state.width / 2 - petWindowOffsetX,
     state.y - state.height + petWindowOffsetBottom,
@@ -4093,6 +4101,25 @@ async function tickIdleRoaming(engine: PetEngine, state: RoamState, now: number)
   if (!state.lastFrameAt) state.lastFrameAt = now;
   const dt = Math.min(0.08, Math.max(0.001, (now - state.lastFrameAt) / 1000));
   state.lastFrameAt = now;
+
+  if (isManualPetControlActive()) return;
+  if (pendingDrop) {
+    // Refresh the work area before any sync can clamp to the previous screen,
+    // including when gravity is off or a mode has paused the physics loop.
+    const drop = pendingDrop;
+    await drop;
+    const bounds = await getRoamBounds();
+    if (drop !== pendingDrop || isManualPetControlActive()) return;
+    state.bounds = bounds;
+    state.platforms = [];
+    state.lastPlatformScanAt = -Infinity;
+    state.platformId = "";
+    state.grounded = !isPetGravityEnabled();
+    state.vx = state.vy = 0;
+    pendingDrop = null;
+    await syncRoamStateFromWindow(engine, state, false);
+    return;
+  }
 
   const recentlyDragged = Date.now() - lastDragEndTime < 1200;
   const shouldSyncWindow = now - state.lastWindowSyncAt > 220;
@@ -4117,8 +4144,7 @@ async function tickIdleRoaming(engine: PetEngine, state: RoamState, now: number)
     if (shouldSyncWindow) await syncRoamStateFromWindow(engine, state, false);
     state.vx = 0;
     state.nextDecisionAt = now + 500;
-    const manualDragActive = hasStartedDragging || isDraggingInProgress;
-    if (!isMeritMode && !manualDragActive) {
+    if (!isMeritMode && !isManualPetControlActive()) {
       const fixedState = isKeyboardCompanionActive
         ? keyboardCompanionState(engine)
         : activeModeAnimationState(engine) ?? "idle";
@@ -4315,17 +4341,7 @@ async function setupDrag(engine: PetEngine): Promise<void> {
       hasStartedDragging = true;
       isDraggingInProgress = true;
       applyDragRunningState(engine, dx < 0 ? "left" : "right");
-      Promise.all([
-        cursorPosition(),
-        getCurrentWindow().outerPosition(),
-      ]).then(([cursor, position]) => {
-        dragOffsetX = cursor.x - position.x;
-        dragOffsetY = cursor.y - position.y;
-        startManualWindowDrag(engine, container);
-      }).catch((err) => {
-        console.warn("prepare manual drag failed:", err);
-        forceEndDrag(engine, container);
-      });
+      startManualWindowDrag(engine, container);
     }
   });
 
@@ -4585,7 +4601,7 @@ async function setupContextMenu(engine: PetEngine): Promise<void> {
   if (!hitbox || !menu || !managerButton || !reminderButton || !todoButton || !focusButton || !meritButton || !musicButton || !catWalkButton || !recallButton || !quitButton) return;
 
   // Apply persisted always-on-top state on startup
-  await appWindow.setAlwaysOnTop(isAlwaysOnTop);
+  await setPetAlwaysOnTop(isAlwaysOnTop);
   updateCatWalkButton();
 
   const hideMenu = (): void => {
