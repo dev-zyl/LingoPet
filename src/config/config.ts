@@ -1,4 +1,7 @@
 import "./style.css";
+import {
+  getApiKeyForEditing, isTauriRuntime, listModels, normalizeApiEndpoint, saveApiKey, testConnection,
+} from "../llm";
 import style1Ornaments from "../assets/ui/speech-bubble-style-1-ornaments.png";
 import style2Ornaments from "../assets/ui/speech-bubble-style-2-ornaments.png";
 import style3Ornaments from "../assets/ui/speech-bubble-style-3-ornaments.png";
@@ -154,7 +157,6 @@ const WORKSHOP_GROUPS_PER_PAGE = 6;
 const WORKSHOP_ACTION_ORDER = ["focus", "music", "merit"];
 const LS_PET_SIZE_SCALE = "pet_size_scale";
 const LS_API_ENDPOINT = "pet_api_endpoint";
-const LS_API_KEY = "pet_api_key";
 const LS_API_MODEL = "pet_api_model";
 const LS_CHAT_MODE = "pet_chat_mode";
 const LS_PERSONA_MODE = "pet_persona_mode";
@@ -488,29 +490,10 @@ function readMarketTotal(data: any): number | null {
   return Number.isFinite(total) && total > 0 ? total : null;
 }
 
-function isTauriRuntime(): boolean {
-  return "__TAURI_INTERNALS__" in window;
-}
+let apiKeyEdited = false;
 
-async function saveApiKey(key: string): Promise<void> {
-  if (!isTauriRuntime()) {
-    if (key) localStorage.setItem(LS_API_KEY, key);
-    else localStorage.removeItem(LS_API_KEY);
-    return;
-  }
-  if (key) {
-    await invoke("set_api_key", { key });
-    localStorage.removeItem(LS_API_KEY);
-  } else {
-    await invoke("delete_api_key");
-  }
-}
-
-async function getApiKey(): Promise<string> {
-  if (!isTauriRuntime()) {
-    return localStorage.getItem(LS_API_KEY) || "";
-  }
-  return await invoke<string | null>("get_api_key") || "";
+function draftApiKey(): string | undefined {
+  return apiKeyEdited ? els.apiKey.value.trim() : undefined;
 }
 
 interface ActiveMessage {
@@ -790,12 +773,6 @@ async function installAppUpdate(): Promise<void> {
   }
 }
 
-function normalizeApiEndpoint(value: string): string {
-  const endpoint = value.trim().replace(/\/+$/, "");
-  if (!endpoint) return "";
-  return endpoint.endsWith("/chat/completions") ? endpoint : `${endpoint}/v1/chat/completions`;
-}
-
 function updateApiConfigVisibility(): void {
   const isAwaken = els.chatMode.value === "awaken";
   els.apiConfigFields.hidden = !isAwaken;
@@ -810,25 +787,10 @@ function updatePersonaVisibility(): void {
   els.customPersona.disabled = !isAwaken || !isCustomPersona;
 }
 
-function modelsEndpointFromChatEndpoint(value: string): string {
-  const endpoint = normalizeApiEndpoint(value);
-  if (!endpoint) return "";
-  return endpoint.replace(/\/chat\/completions$/, "/models");
-}
-
-function modelIdsFromResponse(data: unknown): string[] {
-  const items = (data as { data?: unknown }).data;
-  if (!Array.isArray(items)) return [];
-  return items
-    .map((item) => (item as { id?: unknown }).id)
-    .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
-}
-
 async function fetchModelList(): Promise<void> {
-  const endpoint = modelsEndpointFromChatEndpoint(els.apiEndpoint.value);
-  const key = els.apiKey.value.trim() || await getApiKey();
-  if (!endpoint || !key) {
-    setApiConfigStatus("请先填写大模型地址和 API Key。", true);
+  const endpoint = els.apiEndpoint.value.trim();
+  if (!endpoint) {
+    setApiConfigStatus("请先填写大模型地址。", true);
     return;
   }
 
@@ -836,14 +798,7 @@ async function fetchModelList(): Promise<void> {
   els.fetchModels.disabled = true;
   els.fetchModels.textContent = "获取中...";
   try {
-    const resp = await fetch(endpoint, {
-      headers: {
-        "Authorization": `Bearer ${key}`,
-      },
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-    const models = modelIdsFromResponse(await resp.json());
+    const models = await listModels(endpoint, draftApiKey());
     els.apiModelSelect.replaceChildren();
     for (const id of models) {
       const option = document.createElement("option");
@@ -854,7 +809,7 @@ async function fetchModelList(): Promise<void> {
 
     if (models.length === 0) {
       els.apiModelSelect.hidden = true;
-      setApiConfigStatus("未获取到模型列表", true);
+      setApiConfigStatus("模型列表为空，可手动填写模型名称后测试。", true);
       return;
     }
 
@@ -868,7 +823,7 @@ async function fetchModelList(): Promise<void> {
   } catch (err) {
     els.apiModelSelect.replaceChildren();
     els.apiModelSelect.hidden = true;
-    setApiConfigStatus(`未获取到模型列表：${err instanceof Error ? err.message : String(err)}`, true);
+    setApiConfigStatus(`未获取到模型列表，可手动填写模型名称后测试。${err instanceof Error ? err.message : String(err)}`, true);
   } finally {
     els.fetchModels.disabled = false;
     els.fetchModels.textContent = original;
@@ -876,11 +831,10 @@ async function fetchModelList(): Promise<void> {
 }
 
 async function testApiConfig(): Promise<void> {
-  const endpoint = normalizeApiEndpoint(els.apiEndpoint.value);
-  const key = els.apiKey.value.trim() || await getApiKey();
+  const key = draftApiKey();
   const model = els.apiModel.value.trim() || "gpt-3.5-turbo";
-  if (!endpoint || !key || !model) {
-    setApiConfigStatus("请先填写大模型地址、API Key 和模型名称。", true);
+  if (!els.apiEndpoint.value.trim()) {
+    setApiConfigStatus("请先填写大模型地址。", true);
     return;
   }
 
@@ -888,25 +842,16 @@ async function testApiConfig(): Promise<void> {
   els.testApi.disabled = true;
   els.testApi.textContent = "测试中...";
   try {
-    const resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${key}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: "ping" }],
-        max_tokens: 1,
-      }),
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
+    const endpoint = normalizeApiEndpoint(els.apiEndpoint.value);
+    await testConnection(endpoint, model, "ping", key);
+    if (key && key === draftApiKey()) {
+      await saveApiKey(key);
+      apiKeyEdited = false;
+    }
     els.apiEndpoint.value = endpoint;
     els.apiModel.value = model;
     localStorage.setItem(LS_API_ENDPOINT, endpoint);
     localStorage.setItem(LS_API_MODEL, model);
-    await saveApiKey(key);
     setApiConfigStatus("连接成功，配置已保存。");
   } catch (err) {
     setApiConfigStatus(`测试失败：${err instanceof Error ? err.message : String(err)}`, true);
@@ -2654,7 +2599,10 @@ async function loadSettings(): Promise<void> {
   els.customPersona.value = localStorage.getItem(LS_CUSTOM_PERSONA) || "";
   els.apiEndpoint.value = localStorage.getItem(LS_API_ENDPOINT) || "";
   els.apiModel.value = localStorage.getItem(LS_API_MODEL) || "gpt-3.5-turbo";
-  els.apiKey.value = await getApiKey().catch(() => "");
+  if (state.view === "settings" && !apiKeyEdited) {
+    const key = await getApiKeyForEditing().catch(() => "");
+    if (!apiKeyEdited) els.apiKey.value = key;
+  }
   updateApiConfigVisibility();
   updatePersonaVisibility();
   void loadPetsPath();
@@ -2912,11 +2860,15 @@ els.speechBubbleStyleRadios.forEach((radio) => {
   });
 });
 els.apiEndpoint.addEventListener("change", () => {
-  const endpoint = normalizeApiEndpoint(els.apiEndpoint.value);
-  els.apiEndpoint.value = endpoint;
-  if (endpoint) localStorage.setItem(LS_API_ENDPOINT, endpoint);
-  else localStorage.removeItem(LS_API_ENDPOINT);
-  setApiConfigStatus(endpoint ? "大模型地址已保存。" : "大模型地址已清空。");
+  try {
+    const endpoint = normalizeApiEndpoint(els.apiEndpoint.value);
+    els.apiEndpoint.value = endpoint;
+    if (endpoint) localStorage.setItem(LS_API_ENDPOINT, endpoint);
+    else localStorage.removeItem(LS_API_ENDPOINT);
+    setApiConfigStatus(endpoint ? "大模型地址已保存。" : "大模型地址已清空。");
+  } catch (err) {
+    setApiConfigStatus(err instanceof Error ? err.message : "大模型地址无效", true);
+  }
 });
 els.apiModel.addEventListener("change", () => {
   const model = els.apiModel.value.trim() || "gpt-3.5-turbo";
@@ -2932,11 +2884,24 @@ els.apiModelSelect.addEventListener("change", () => {
   localStorage.setItem(LS_API_MODEL, model);
   setApiConfigStatus("模型名称已保存。");
 });
+// Keep a draft in the focused field when testing it. Otherwise the change
+// event on blur would overwrite the saved credential before the request.
+for (const button of [els.fetchModels, els.testApi]) {
+  button.addEventListener("mousedown", event => {
+    if (document.activeElement === els.apiKey && draftApiKey()) event.preventDefault();
+  });
+}
+els.apiKey.addEventListener("input", () => { apiKeyEdited = true; });
 els.apiKey.addEventListener("change", () => {
+  if (!apiKeyEdited) return;
   const key = els.apiKey.value.trim();
   void saveApiKey(key)
-    .then(() => setApiConfigStatus(key ? "API Key 已保存到系统凭据。" : "API Key 已清空。"))
-    .catch((err) => setApiConfigStatus(`API Key 保存失败：${err}`, true));
+    .then(() => {
+      if (key !== els.apiKey.value.trim()) return;
+      apiKeyEdited = false;
+      setApiConfigStatus(key ? "API Key 已保存到系统凭据。" : "API Key 已清空。");
+    })
+    .catch(() => setApiConfigStatus("API Key 保存失败，请检查系统凭据权限。", true));
 });
 els.fetchModels.addEventListener("click", () => void fetchModelList());
 els.testApi.addEventListener("click", () => void testApiConfig());
